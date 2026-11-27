@@ -4,7 +4,7 @@
 // Incrementing CACHE_VERSION will kick off the install event and force
 // previously cached resources to be updated from the network.
 /** @type {string} */
-const CACHE_VERSION = '1795780126|8342882';
+const CACHE_VERSION = '1795781312|7346890';
 /** @type {string} */
 const CACHE_PREFIX = 'Маршрут построен-sw-cache-';
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
@@ -21,7 +21,7 @@ const CACHEABLE_FILES = ["index.wasm","index.pck"];
 const FULL_CACHE = CACHED_FILES.concat(CACHEABLE_FILES);
 
 const APP_ICONS = ["index.manifest.json","index.144x144.png","index.180x180.png","index.512x512.png"];
-const DOWNLOAD_BYTES = {"index.pck":18781204,"index.wasm":39514754};
+const DOWNLOAD_BYTES = {"index.pck":18192324,"index.wasm":39514754};
 // Godot supplies CACHE_PREFIX, CACHE_VERSION, OFFLINE_URL and the export's
 // FULL_CACHE in the preceding header. Each installation owns its directory.
 const directory = self.registration.scope;
