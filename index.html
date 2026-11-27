@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#23334f">
+  <title>Маршрут построен!</title>
+  <link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
+<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
+<link rel="manifest" href="index.manifest.json">
+
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; }
+    body {
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+      background: #dce5d4;
+      font-family: system-ui, sans-serif;
+    }
+    main {
+      position: relative;
+      width: 100%;
+      height: 100vh;
+      height: 100dvh;
+      padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+      background: #23334f;
+      box-shadow: 0 0 48px #2545382b;
+    }
+    canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+    #loading {
+      position: absolute; inset: 0; display: grid; align-content: center;
+      justify-items: center; gap: 1rem; padding: 1.5rem; text-align: center;
+      background: #23334f; color: #fff5d9;
+      background-image: radial-gradient(ellipse at center, #334e60 0, #23334f 72%);
+    }
+    #crest { width: 4.75rem; height: 4.75rem; border-radius: 18%; box-shadow: 0 .25rem 0 #192b3e; }
+    #loading h1 { margin: .35rem 0 0; font-size: clamp(1.65rem, 5vw, 2.65rem); letter-spacing: -.035em; }
+    #message { max-width: 32rem; line-height: 1.45; }
+    progress { width: min(18rem, 85%); height: .65rem; accent-color: #ffcd56; }
+    #amount { font-size: .94rem; color: #fbd580; font-variant-numeric: tabular-nums; }
+    #amount:empty { display: none; }
+    #loading button { padding: .7rem 1.3rem; border: 2px solid #152a42; border-radius: .7rem; background: #ffcd56; color: #23334f; font: 700 1rem system-ui, sans-serif; box-shadow: 0 .2rem 0 #152a42; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <main>
+    <canvas id="game" tabindex="0" aria-label="Маршрут построен! Карта города и диспетчерская"></canvas>
+    <section id="loading" aria-labelledby="title">
+      <img id="crest" alt="" hidden>
+      <h1 id="title">Маршрут построен!</h1>
+      <span id="message" role="status">Открываем диспетчерскую…</span>
+      <progress id="progress" aria-label="Загрузка игры"></progress>
+      <span id="amount"></span>
+      <button id="retry" type="button" hidden>Попробовать ещё раз</button>
+      <noscript>Для игры включи JavaScript.</noscript>
+    </section>
+  </main>
+  <script>
+    const canvas = document.querySelector('#game');
+    const progress = document.querySelector('#progress');
+    const amount = document.querySelector('#amount');
+    const message = document.querySelector('#message');
+    const retry = document.querySelector('#retry');
+    retry.addEventListener('click', () => location.reload());
+    const icon = document.querySelector('link[rel~="icon"]');
+    if (icon) {
+      const crest = document.querySelector('#crest');
+      crest.onload = () => { crest.hidden = false; };
+      crest.src = icon.href;
+    }
+
+    function showBytes(current, total) {
+      if (total <= 0) return;
+      progress.max = total;
+      progress.value = Math.min(current, total);
+      const mb = bytes => (bytes / 1000000).toLocaleString('ru', {maximumFractionDigits: 1});
+      amount.textContent = mb(progress.value) + ' из ' + mb(total) + ' МБ';
+    }
+
+    const saveKey = 'route-built:' + location.pathname.replace(/index\.html$/, '') + ':latest';
+    let ownsCareer = false;
+    let observedSave = null;
+    window.RouteBuiltSave = {
+      read() {
+        try { observedSave = localStorage.getItem(saveKey); return observedSave || ''; }
+        catch { return ''; }
+      },
+      unchanged() {
+        if (!ownsCareer) return false;
+        try { return localStorage.getItem(saveKey) === observedSave; }
+        catch { return true; } // IndexedDB still works if the mirror is unavailable.
+      },
+      write(record) {
+        if (!this.unchanged()) return false;
+        try { localStorage.setItem(saveKey, record); observedSave = record; return true; }
+        catch { return false; }
+      }
+    };
+
+    function waitingForCareer() {
+      document.querySelector('#message').textContent =
+        'Карьера открыта в другой вкладке. Закрой её, и здесь откроется последнее сохранение.';
+      progress.removeAttribute('value');
+    }
+
+    // An exclusive upgrade connection works on older browsers without Web Locks.
+    // It lives until this page closes, including while its clocks are suspended.
+    function lockWithDatabase(name) {
+      return new Promise((resolve, reject) => {
+        const probe = indexedDB.open(name);
+        probe.onerror = () => reject(probe.error);
+        probe.onblocked = waitingForCareer;
+        probe.onsuccess = () => {
+          const version = probe.result.version;
+          probe.result.close();
+          const claim = indexedDB.open(name, version + 1);
+          let upgraded = false;
+          claim.onupgradeneeded = () => { upgraded = true; };
+          claim.onblocked = waitingForCareer;
+          claim.onerror = () => {
+            if (claim.error?.name === 'VersionError') resolve(lockWithDatabase(name));
+            else reject(claim.error);
+          };
+          claim.onsuccess = () => {
+            if (!upgraded) {
+              claim.result.close();
+              resolve(lockWithDatabase(name));
+              return;
+            }
+            const owner = claim.result;
+            owner.onversionchange = () => {}; // Keep other pages waiting.
+            owner.onclose = () => location.reload();
+            window.addEventListener('pagehide', () => { ownsCareer = false; owner.close(); }, {once: true});
+            resolve();
+          };
+        };
+      });
+    }
+
+    // Lock before Godot mounts its in-memory filesystem from IndexedDB. Even a
+    // waiting tab must mount a fresh copy after the previous writer has closed.
+    async function openCareerTab() {
+      const name = 'route-built:career-writer';
+      if (navigator.locks) {
+        await new Promise((resolve, reject) => {
+          const hold = () => {
+            ownsCareer = true;
+            resolve();
+            return new Promise(release => {
+              window.addEventListener('pagehide', () => { ownsCareer = false; release(); }, {once: true});
+            });
+          };
+          navigator.locks.request(name, {ifAvailable: true}, lock => {
+            if (lock) return hold();
+            waitingForCareer();
+            return navigator.locks.request(name, hold);
+          }).catch(reject);
+        });
+      } else {
+        await lockWithDatabase(name);
+        ownsCareer = true;
+      }
+      window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+      document.querySelector('#message').textContent = 'Открываем диспетчерскую…';
+      return true;
+    }
+
+    function fitCanvas() {
+      const ratio = Math.min(window.devicePixelRatio || 1, 2);
+      const bounds = canvas.getBoundingClientRect();
+      const width = Math.max(1, Math.round(bounds.width * ratio));
+      const height = Math.max(1, Math.round(bounds.height * ratio));
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+    }
+
+    function reached(worker, states) {
+      return new Promise((resolve, reject) => {
+        function changed() {
+          if (worker.state === 'redundant') {
+            worker.removeEventListener('statechange', changed);
+            reject(new Error('Загрузка обновления прервалась.'));
+          } else if (states.includes(worker.state)) {
+            worker.removeEventListener('statechange', changed);
+            resolve();
+          }
+        }
+        worker.addEventListener('statechange', changed);
+        changed();
+      });
+    }
+
+    async function prepareOffline(file) {
+      if (!file || !window.isSecureContext || !('serviceWorker' in navigator)) return false;
+      const sw = navigator.serviceWorker;
+      const url = new URL(file, location.href);
+      const directory = new URL('./', url).href;
+      const previous = sw.controller;
+      let registration = await sw.getRegistration(directory);
+      const knownScript = registration?.installing || registration?.waiting || registration?.active;
+      if (!registration || registration.scope !== directory || knownScript?.scriptURL !== url.href) {
+        registration = await sw.register(url, {scope: directory, updateViaCache: 'none'});
+      } else if (navigator.onLine) {
+        // Keep the active release playable if the host or a new upload is unavailable.
+        try { await registration.update(); } catch {}
+      }
+      const staged = registration.installing || registration.waiting;
+      if (staged) {
+        message.textContent = registration.active
+          ? 'Проверяем обновление…' : 'Загружаем город для игры без интернета…';
+        const channel = new MessageChannel();
+        channel.port1.onmessage = event => showBytes(event.data.loaded, event.data.total);
+        staged.postMessage('download-progress', [channel.port2]);
+        try { await reached(staged, ['installed', 'activating', 'activated']); }
+        finally { channel.port1.close(); }
+      }
+      if (registration.waiting) {
+        const candidate = registration.waiting;
+        const permitted = await new Promise(resolve => {
+          const channel = new MessageChannel();
+          // An older worker or a closing browser tab may never acknowledge.
+          const timeout = setTimeout(() => { channel.port1.close(); resolve(false); }, 2500);
+          channel.port1.onmessage = event => {
+            clearTimeout(timeout);
+            channel.port1.close();
+            resolve(event.data);
+          };
+          candidate.postMessage('activate-on-open', [channel.port2]);
+        });
+        if (!permitted) return false;
+        await reached(candidate, ['activated']);
+      }
+      const active = registration.active || staged;
+      if (active) await reached(active, ['activated']);
+      // The HTML may still belong to the preceding release. Re-enter under
+      // the new controller before loading its JS, WASM or project pack.
+      if (previous && previous !== sw.controller && sw.controller?.scriptURL === url.href) {
+        location.reload();
+        return true;
+      }
+      return false;
+    }
+
+    async function start() {
+      if (!await openCareerTab()) return;
+      const config = {"args":[],"canvasResizePolicy":0,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":20746464,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
+      try { if (await prepareOffline(config.serviceWorker)) return; }
+      catch (error) { console.warn('Офлайн-копия пока недоступна.', error); }
+      const cached = !!navigator.serviceWorker?.controller;
+      amount.textContent = '';
+      progress.removeAttribute('value');
+      message.textContent = cached ? 'Открываем диспетчерскую…' : 'Загружаем карту и диспетчерскую…';
+      await new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'index.js';
+        script.onload = resolve;
+        script.onerror = () => reject(new Error('Не удалось загрузить движок.'));
+        document.body.appendChild(script);
+      });
+      const missing = Engine.getMissingFeatures({threads: false});
+      if (missing.length) throw new Error('Браузеру требуется ' + missing.join(', '));
+      fitCanvas();
+      new ResizeObserver(fitCanvas).observe(canvas);
+      const engine = new Engine({...config, serviceWorker: ''});
+      await engine.startGame({
+        canvas,
+        canvasResizePolicy: 0,
+        onProgress(current, total) {
+          if (!cached) showBytes(current, total);
+        }
+      });
+      document.querySelector('#loading').remove();
+      canvas.focus();
+    }
+    start().catch(error => {
+      console.error(error);
+      progress.hidden = true;
+      amount.textContent = '';
+      message.textContent = 'Не удалось открыть игру. ' + (error.message || 'Проверь подключение к интернету.');
+      retry.hidden = false;
+    });
+  </script>
+</body>
+</html>
+
