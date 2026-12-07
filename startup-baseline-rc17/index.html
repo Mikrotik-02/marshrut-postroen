@@ -1,0 +1,608 @@
+<!doctype html>
+<html lang="ru" data-route-built-platform="standalone">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#23334f">
+  <title>Маршрут построен!</title>
+  <link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
+<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
+<link rel="manifest" href="index.manifest.json">
+
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; }
+    body {
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+      background: #dce5d4;
+      font-family: system-ui, sans-serif;
+    }
+    main {
+      position: relative;
+      width: 100%;
+      height: 100vh;
+      height: 100dvh;
+      padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+      background: #23334f;
+      box-shadow: 0 0 48px #2545382b;
+    }
+    canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+    #loading {
+      position: absolute; inset: 0; display: grid; align-content: center;
+      justify-items: center; gap: 1rem; padding: 1.5rem; text-align: center;
+      background: #23334f; color: #fff5d9;
+      background-image: radial-gradient(ellipse at center, #334e60 0, #23334f 72%);
+    }
+    #crest { width: 4.75rem; height: 4.75rem; border-radius: 18%; box-shadow: 0 .25rem 0 #192b3e; }
+    #loading h1 { margin: .35rem 0 0; font-size: clamp(1.65rem, 5vw, 2.65rem); letter-spacing: -.035em; }
+    #message { max-width: 32rem; line-height: 1.45; }
+    progress { width: min(18rem, 85%); height: .65rem; accent-color: #ffcd56; }
+    #amount { font-size: .94rem; color: #fbd580; font-variant-numeric: tabular-nums; }
+    #amount:empty { display: none; }
+    #loading button { padding: .7rem 1.3rem; border: 2px solid #152a42; border-radius: .7rem; background: #ffcd56; color: #23334f; font: 700 1rem system-ui, sans-serif; box-shadow: 0 .2rem 0 #152a42; cursor: pointer; }
+    dialog { max-width: min(28rem, 92vw); border: 3px solid #23334f; border-radius: 1rem; padding: 1.1rem; background: #fff5d9; color: #23334f; box-shadow: 0 .35rem 0 #23334f; }
+    dialog::backdrop { background: #172943a6; }
+    dialog p { margin: 0 0 .8rem; font-weight: 800; }
+    dialog button { padding: .65rem; border: 2px solid #23334f; border-radius: .6rem; background: #ffcd56; color: #23334f; font-weight: 700; }
+    dialog button + button { margin-left: .4rem; background: #fff; }
+  </style>
+</head>
+<body>
+  <main>
+    <canvas id="game" tabindex="0" aria-label="Маршрут построен! Карта города и диспетчерская"></canvas>
+    <section id="loading" aria-labelledby="title">
+      <img id="crest" alt="" hidden>
+      <h1 id="title">Маршрут построен!</h1>
+      <span id="message" role="status">Открываем диспетчерскую…</span>
+      <progress id="progress" aria-label="Загрузка игры"></progress>
+      <span id="amount"></span>
+      <button id="retry" type="button" hidden>Попробовать ещё раз</button>
+      <noscript>Для игры включи JavaScript.</noscript>
+    </section>
+  </main>
+  <script>// This script is embedded by the Web export plugin. Only the store ZIP opts in to the SDK.
+(() => {
+  'use strict';
+  const onYandex = document.documentElement.dataset.routeBuiltPlatform === 'yandex';
+  const provider = onYandex ? 'yandex' : 'local';
+  const FILE_LIMIT = 8 * 1024 * 1024;
+  const CLOUD_LIMIT = 200000;
+  const PREFIX = 'routeBuiltCareer_';
+  const encoder = new TextEncoder();
+  let sdk, initialization, writer, busy = false;
+  let ready = false, readySent = false, playing = false, markedPlaying = false, platformPause = false;
+  let pendingWrite;
+
+  function issue(kind, detail) {
+    return Object.assign(new Error(detail), {kind});
+  }
+  function accountChanged() {
+    return issue('account_changed', 'Аккаунт Яндекса изменился. Сверь сохранения ещё раз.');
+  }
+  function conflict() {
+    return issue('conflict', 'Облачная копия изменилась на другом устройстве. Сверь версии ещё раз.');
+  }
+  function timed(promise, ms = 15000) {
+    let timer;
+    return Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(issue('unavailable', 'Яндекс пока не ответил. Проверь подключение и сверь копии ещё раз.')), ms);
+    })]).finally(() => clearTimeout(timer));
+  }
+  function isPlatformPaused() {
+    return onYandex && (platformPause || document.hidden);
+  }
+  function updateGameplay() {
+    if (!sdk || !ready) return;
+    const active = playing && !isPlatformPaused();
+    if (active === markedPlaying) return;
+    markedPlaying = active;
+    if (active) sdk.features.GameplayAPI?.start();
+    else sdk.features.GameplayAPI?.stop();
+  }
+  function gameReady() {
+    ready = true;
+    if (sdk && !readySent) {
+      sdk.features.LoadingAPI.ready();
+      readySent = true;
+    }
+    updateGameplay();
+  }
+  async function initialize() {
+    if (!onYandex) throw issue('unavailable', 'Облако Яндекса доступно в версии для Яндекс Игр.');
+    if (sdk) return sdk;
+    if (!initialization) {
+      initialization = (async () => {
+        if (!window.YaGames) {
+          const tag = document.createElement('script');
+          tag.src = '/sdk.js';
+          try {
+            await timed(new Promise((resolve, reject) => {
+              tag.onload = resolve;
+              tag.onerror = () => reject(issue('unavailable', 'Не удалось подключиться к Яндекс Играм.'));
+              document.head.append(tag);
+            }));
+          } finally { tag.remove(); }
+        }
+        const connected = await timed(window.YaGames.init());
+        connected.on('game_api_pause', () => { platformPause = true; updateGameplay(); });
+        connected.on('game_api_resume', () => { platformPause = false; updateGameplay(); });
+        sdk = connected;
+        if (ready) gameReady();
+        return sdk;
+      })().finally(() => { initialization = undefined; });
+    }
+    return initialization;
+  }
+  document.addEventListener('visibilitychange', updateGameplay);
+  if (onYandex) initialize().catch(() => {}); // A guest can still play if the platform is offline.
+
+  function accountOf(player) {
+    if (!player.isAuthorized()) return '';
+    const id = player.getUniqueID();
+    if (typeof id !== 'string' || !id) throw issue('unavailable', 'Яндекс пока не передал идентификатор игрока.');
+    return id;
+  }
+  async function getPlayer() {
+    return timed((await initialize()).getPlayer());
+  }
+  async function playerFor(expectedAccount) {
+    const player = await getPlayer();
+    const account = accountOf(player);
+    if (expectedAccount !== undefined && account !== expectedAccount) throw accountChanged();
+    if (!account) throw issue('unavailable', 'Сначала войди в Яндекс ID из профиля.');
+    return {player, account};
+  }
+  function validateRecord(record) {
+    if (typeof record !== 'string' || record.length > FILE_LIMIT)
+      throw issue('too_large', 'Копия слишком велика для загрузки.');
+    if (record.length < 48 || record.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(record))
+      throw issue('invalid', 'Выбери файл карьеры «Маршрут построен!».');
+  }
+  function decode64(text) {
+    const bytes = atob(text);
+    return Uint8Array.from(bytes, c => c.charCodeAt(0));
+  }
+  function encode64(bytes) {
+    let text = '';
+    for (let start = 0; start < bytes.length; start += 32768)
+      text += String.fromCharCode(...bytes.subarray(start, start + 32768));
+    return btoa(text);
+  }
+  async function revision(record) {
+    const bytes = await crypto.subtle.digest('SHA-256', encoder.encode(record));
+    return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+  }
+  async function pack(record) {
+    validateRecord(record);
+    let codec = 'raw', data = record;
+    if (typeof CompressionStream === 'function' && typeof DecompressionStream === 'function') {
+      const stream = new Blob([decode64(record)]).stream().pipeThrough(new CompressionStream('gzip'));
+      const compressed = encode64(new Uint8Array(await new Response(stream).arrayBuffer()));
+      if (compressed.length < data.length) { codec = 'gzip'; data = compressed; }
+    }
+    return {codec, data, revision:await revision(record)};
+  }
+  async function unpack(entry) {
+    const damaged = () => issue('invalid', 'Облачная копия повреждена. Локальная карьера сохранена.');
+    if (typeof entry.data !== 'string' || entry.data.length > CLOUD_LIMIT) throw damaged();
+    let record = entry.data;
+    if (entry.codec === 'gzip') {
+      if (typeof DecompressionStream !== 'function')
+        throw issue('unavailable', 'Открой игру в браузере с поддержкой распаковки облачной копии.');
+      const stream = new Blob([decode64(entry.data)]).stream().pipeThrough(new DecompressionStream('gzip'));
+      const reader = stream.getReader();
+      const chunks = [];
+      let size = 0;
+      for (;;) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > FILE_LIMIT * .75) { await reader.cancel(); throw damaged(); }
+        chunks.push(value);
+      }
+      record = encode64(new Uint8Array(await new Blob(chunks).arrayBuffer()));
+    } else if (entry.codec !== 'raw') throw damaged();
+    validateRecord(record);
+    if (await revision(record) !== entry.revision) throw damaged();
+    return {revision:entry.revision, record};
+  }
+
+  // Player.setData has no conditional write. Each installation owns one key:
+  // concurrent uploads keep both careers, rather than competing for one slot.
+  // Vector clocks distinguish alternative heads from superseded copies.
+  function writerId() {
+    if (writer) return writer;
+    const key = 'route-built:cloud-writer';
+    try { writer = localStorage.getItem(key); } catch {}
+    if (!/^[a-f0-9]{32}$/.test(writer || '')) {
+      writer = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+      try { localStorage.setItem(key, writer); } catch {}
+    }
+    return writer;
+  }
+  function dominates(a, b) {
+    return Object.entries(b.clock).every(([id, step]) => (a.clock[id] || 0) >= step)
+      && Object.entries(a.clock).some(([id, step]) => step > (b.clock[id] || 0));
+  }
+  async function slots(player) {
+    const all = await timed(player.getData());
+    if (!all || Array.isArray(all) || typeof all !== 'object')
+      throw issue('invalid', 'Яндекс вернул некорректное сохранение.');
+    const values = Object.entries(all).filter(([key]) => key.startsWith(PREFIX)).map(([key, slot]) => {
+      const id = key.slice(PREFIX.length);
+      if (!/^[a-f0-9]{32}$/.test(id) || slot?.version !== 1 || !/^[a-f0-9]{64}$/.test(slot.revision)
+        || !slot.clock || !slot.clock[id] || !Object.entries(slot.clock).every(([device, n]) =>
+          /^[a-f0-9]{32}$/.test(device) && Number.isSafeInteger(n) && n > 0))
+        throw issue('invalid', 'Облачное сохранение имеет неизвестный формат.');
+      return slot;
+    });
+    const heads = values.filter(a => !values.some(b => dominates(b, a)));
+    const unique = [...new Map(heads.map(slot => [slot.revision, slot])).values()];
+    unique.sort((a, b) => a.revision.localeCompare(b.revision));
+    return {all, heads, unique, expected:unique.map(s => s.revision).join(',')};
+  }
+  async function pull(payload) {
+    const {player, account} = await playerFor(payload.account);
+    const current = await slots(player);
+    if (payload.expected !== undefined && current.expected !== payload.expected) throw conflict();
+    const copies = await Promise.all(current.unique.map(unpack));
+    await playerFor(account);
+    const chosen = copies[0] || {revision:'', record:''};
+    return {account, expected:current.expected, ...chosen, alternatives:copies.slice(1)};
+  }
+  async function push(payload) {
+    if (!payload.account || typeof payload.expected !== 'string') throw accountChanged();
+    if (pendingWrite) throw issue('busy', 'Дождись ответа Яндекса на предыдущую запись.');
+    const encoded = await pack(payload.record);
+    const {player, account} = await playerFor(payload.account);
+    const current = await slots(player);
+    if (current.expected !== payload.expected) throw conflict();
+    if (current.unique.length === 1 && current.unique[0].revision === encoded.revision) {
+      await playerFor(account);
+      return {account, expected:encoded.revision, revision:encoded.revision};
+    }
+    const id = writerId(), clock = {};
+    for (const head of current.heads)
+      for (const [device, n] of Object.entries(head.clock)) clock[device] = Math.max(clock[device] || 0, n);
+    clock[id] = (clock[id] || 0) + 1;
+    const entry = {[PREFIX + id]:{version:1, clock, ...encoded}};
+    if (encoder.encode(JSON.stringify({...current.all, ...entry})).length > CLOUD_LIMIT)
+      throw issue('too_large', 'В облаке Яндекса недостаточно места для этой карьеры. Локальная копия сохранена.');
+    const authorized = await playerFor(account);
+    pendingWrite = Promise.resolve(authorized.player.setData(entry, true)).finally(() => { pendingWrite = undefined; });
+    await timed(pendingWrite);
+    const verified = await slots((await playerFor(account)).player);
+    if (verified.expected !== encoded.revision) throw conflict();
+    return {account, expected:verified.expected, revision:encoded.revision};
+  }
+
+  // When Godot processes a tap a frame later, Safari can already have cleared
+  // transient user activation. A native control gives the chooser a fresh tap.
+  function fileDialog(label, action) {
+    return new Promise((resolve, reject) => {
+      const overlay = document.createElement('dialog');
+      const title = document.createElement('p'), choose = document.createElement('button'), cancel = document.createElement('button');
+      title.textContent = 'Перенос карьеры'; choose.textContent = label; cancel.textContent = 'Отмена';
+      overlay.setAttribute('aria-label', title.textContent);
+      overlay.append(title, choose, cancel);
+      const close = () => { overlay.remove(); document.getElementById('game')?.focus(); };
+      cancel.onclick = () => { close(); reject(issue('cancelled', '')); };
+      overlay.oncancel = event => { event.preventDefault(); cancel.click(); };
+      choose.onclick = () => { choose.disabled = true; action().then(resolve, reject).finally(close); };
+      document.body.append(overlay);
+      overlay.showModal();
+    });
+  }
+  function withGesture(label, action) {
+    return navigator.userActivation?.isActive === true ? action() : fileDialog(label, action);
+  }
+  function pickFile() {
+    return new Promise((resolve, reject) => {
+      const input = document.createElement('input');
+      input.type = 'file'; input.accept = '.routebuilt,text/plain,application/octet-stream'; input.hidden = true;
+      let settled = false;
+      const finish = file => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener('focus', regained);
+        input.remove();
+        if (file) resolve(file); else reject(issue('cancelled', ''));
+      };
+      const regained = () => setTimeout(() => finish(input.files?.[0]), 500);
+      input.onchange = () => finish(input.files?.[0]);
+      input.oncancel = () => finish();
+      window.addEventListener('focus', regained);
+      document.body.append(input);
+      try { if (input.showPicker) input.showPicker(); else input.click(); }
+      catch { finish(); }
+    });
+  }
+  async function localFile(action, payload) {
+    if (onYandex) throw issue('unavailable', 'В Яндекс Играх карьеру можно перенести через Яндекс ID.');
+    if (action === 'file_import') {
+      // A Godot button is dispatched on a later frame. Chrome can report
+      // active user activation there yet immediately cancel its file picker.
+      const file = await fileDialog('Выбрать файл карьеры', pickFile);
+      if (file.size > FILE_LIMIT) throw issue('too_large', 'Файл превышает 8 МиБ.');
+      const record = (await file.text()).trim();
+      validateRecord(record);
+      return {record};
+    }
+    validateRecord(payload.record);
+    await withGesture('Скачать копию карьеры', async () => {
+      const url = URL.createObjectURL(new Blob([payload.record], {type:'application/octet-stream'}));
+      const link = document.createElement('a');
+      link.href = url; link.download = 'marshrut-' + new Date().toISOString().slice(0, 10) + '.routebuilt';
+      document.body.append(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    });
+    return {};
+  }
+  async function perform(action, payload) {
+    if (action === 'file_export' || action === 'file_import') return localFile(action, payload);
+    if (action === 'status' || action === 'login') {
+      if (!onYandex && action === 'status') return {account:''};
+      let player = await getPlayer();
+      if (action === 'login' && !player.isAuthorized()) {
+        try { await sdk.auth.openAuthDialog(); }
+        catch (error) {
+          if (['AUTH_CANCELLED','USER_CANCELLED','CANCELED','CANCELLED'].includes(error?.code)
+            || /cancel|closed|dismiss/i.test(String(error?.message || error))) throw issue('cancelled', '');
+          throw error;
+        }
+        player = await getPlayer();
+        if (!player.isAuthorized()) throw issue('cancelled', '');
+      }
+      return {account:accountOf(player)};
+    }
+    if (action === 'pull') return pull(payload);
+    if (action === 'push') return push(payload);
+    throw issue('invalid', 'Неизвестное действие профиля.');
+  }
+  async function request(action, json, callback) {
+    const context = {provider, files:!onYandex};
+    if (busy) { callback(JSON.stringify({...context,ok:false,kind:'busy',detail:'Заверши текущее действие.'})); return; }
+    busy = true;
+    let reply;
+    try {
+      const result = await perform(action, JSON.parse(json || '{}'));
+      reply = {...context,...result,ok:true,kind:action};
+    } catch (error) {
+      reply = {...context,ok:false,kind:error?.kind || 'error',detail:error?.kind ? error.message : 'Не удалось завершить операцию. Проверь подключение и попробуй ещё раз.'};
+    } finally { busy = false; }
+    callback(JSON.stringify(reply));
+  }
+  window.RouteBuiltProfile = {provider, request, gameReady, isPlatformPaused, setGameplay(value) {playing = !!value; updateGameplay();}};
+})();
+</script>
+  <script>
+    const canvas = document.querySelector('#game');
+    const progress = document.querySelector('#progress');
+    const amount = document.querySelector('#amount');
+    const message = document.querySelector('#message');
+    const retry = document.querySelector('#retry');
+    retry.addEventListener('click', () => location.reload());
+    const icon = document.querySelector('link[rel~="icon"]');
+    if (icon) {
+      const crest = document.querySelector('#crest');
+      crest.onload = () => { crest.hidden = false; };
+      crest.src = icon.href;
+    }
+
+    function showBytes(current, total) {
+      if (total <= 0) return;
+      progress.max = total;
+      progress.value = Math.min(current, total);
+      const mb = bytes => (bytes / 1000000).toLocaleString('ru', {maximumFractionDigits: 1});
+      amount.textContent = mb(progress.value) + ' из ' + mb(total) + ' МБ';
+    }
+
+    const saveKey = 'route-built:' + location.pathname.replace(/index\.html$/, '') + ':latest';
+    let ownsCareer = false;
+    let observedSave = null;
+    window.RouteBuiltSave = {
+      read() {
+        try { observedSave = localStorage.getItem(saveKey); return observedSave || ''; }
+        catch { return ''; }
+      },
+      unchanged() {
+        if (!ownsCareer) return false;
+        try { return localStorage.getItem(saveKey) === observedSave; }
+        catch { return true; } // IndexedDB still works if the mirror is unavailable.
+      },
+      write(record) {
+        if (!this.unchanged()) return false;
+        try { localStorage.setItem(saveKey, record); observedSave = record; return true; }
+        catch { return false; }
+      }
+    };
+
+    function waitingForCareer() {
+      document.querySelector('#message').textContent =
+        'Карьера открыта в другой вкладке. Закрой её, и здесь откроется последнее сохранение.';
+      progress.removeAttribute('value');
+    }
+
+    // An exclusive upgrade connection works on older browsers without Web Locks.
+    // It lives until this page closes, including while its clocks are suspended.
+    function lockWithDatabase(name) {
+      return new Promise((resolve, reject) => {
+        const probe = indexedDB.open(name);
+        probe.onerror = () => reject(probe.error);
+        probe.onblocked = waitingForCareer;
+        probe.onsuccess = () => {
+          const version = probe.result.version;
+          probe.result.close();
+          const claim = indexedDB.open(name, version + 1);
+          let upgraded = false;
+          claim.onupgradeneeded = () => { upgraded = true; };
+          claim.onblocked = waitingForCareer;
+          claim.onerror = () => {
+            if (claim.error?.name === 'VersionError') resolve(lockWithDatabase(name));
+            else reject(claim.error);
+          };
+          claim.onsuccess = () => {
+            if (!upgraded) {
+              claim.result.close();
+              resolve(lockWithDatabase(name));
+              return;
+            }
+            const owner = claim.result;
+            owner.onversionchange = () => {}; // Keep other pages waiting.
+            owner.onclose = () => location.reload();
+            window.addEventListener('pagehide', () => { ownsCareer = false; owner.close(); }, {once: true});
+            resolve();
+          };
+        };
+      });
+    }
+
+    // Lock before Godot mounts its in-memory filesystem from IndexedDB. Even a
+    // waiting tab must mount a fresh copy after the previous writer has closed.
+    async function openCareerTab() {
+      const name = 'route-built:career-writer';
+      if (navigator.locks) {
+        await new Promise((resolve, reject) => {
+          const hold = () => {
+            ownsCareer = true;
+            resolve();
+            return new Promise(release => {
+              window.addEventListener('pagehide', () => { ownsCareer = false; release(); }, {once: true});
+            });
+          };
+          navigator.locks.request(name, {ifAvailable: true}, lock => {
+            if (lock) return hold();
+            waitingForCareer();
+            return navigator.locks.request(name, hold);
+          }).catch(reject);
+        });
+      } else {
+        await lockWithDatabase(name);
+        ownsCareer = true;
+      }
+      window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+      document.querySelector('#message').textContent = 'Открываем диспетчерскую…';
+      return true;
+    }
+
+    function fitCanvas() {
+      const ratio = Math.min(window.devicePixelRatio || 1, 2);
+      const bounds = canvas.getBoundingClientRect();
+      const width = Math.max(1, Math.round(bounds.width * ratio));
+      const height = Math.max(1, Math.round(bounds.height * ratio));
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+    }
+
+    function reached(worker, states) {
+      return new Promise((resolve, reject) => {
+        function changed() {
+          if (worker.state === 'redundant') {
+            worker.removeEventListener('statechange', changed);
+            reject(new Error('Загрузка обновления прервалась.'));
+          } else if (states.includes(worker.state)) {
+            worker.removeEventListener('statechange', changed);
+            resolve();
+          }
+        }
+        worker.addEventListener('statechange', changed);
+        changed();
+      });
+    }
+
+    async function prepareOffline(file) {
+      if (!file || !window.isSecureContext || !('serviceWorker' in navigator)) return false;
+      const sw = navigator.serviceWorker;
+      const url = new URL(file, location.href);
+      const directory = new URL('./', url).href;
+      const previous = sw.controller;
+      let registration = await sw.getRegistration(directory);
+      const knownScript = registration?.installing || registration?.waiting || registration?.active;
+      if (!registration || registration.scope !== directory || knownScript?.scriptURL !== url.href) {
+        registration = await sw.register(url, {scope: directory, updateViaCache: 'none'});
+      } else if (navigator.onLine) {
+        // Keep the active release playable if the host or a new upload is unavailable.
+        try { await registration.update(); } catch {}
+      }
+      const staged = registration.installing || registration.waiting;
+      if (staged) {
+        message.textContent = registration.active
+          ? 'Проверяем обновление…' : 'Загружаем город для игры без интернета…';
+        const channel = new MessageChannel();
+        channel.port1.onmessage = event => showBytes(event.data.loaded, event.data.total);
+        staged.postMessage('download-progress', [channel.port2]);
+        try { await reached(staged, ['installed', 'activating', 'activated']); }
+        finally { channel.port1.close(); }
+      }
+      if (registration.waiting) {
+        const candidate = registration.waiting;
+        const permitted = await new Promise(resolve => {
+          const channel = new MessageChannel();
+          // An older worker or a closing browser tab may never acknowledge.
+          const timeout = setTimeout(() => { channel.port1.close(); resolve(false); }, 2500);
+          channel.port1.onmessage = event => {
+            clearTimeout(timeout);
+            channel.port1.close();
+            resolve(event.data);
+          };
+          candidate.postMessage('activate-on-open', [channel.port2]);
+        });
+        if (!permitted) return false;
+        await reached(candidate, ['activated']);
+      }
+      const active = registration.active || staged;
+      if (active) await reached(active, ['activated']);
+      // The HTML may still belong to the preceding release. Re-enter under
+      // the new controller before loading its JS, WASM or project pack.
+      if (previous && previous !== sw.controller && sw.controller?.scriptURL === url.href) {
+        location.reload();
+        return true;
+      }
+      return false;
+    }
+
+    async function start() {
+      if (!await openCareerTab()) return;
+      const config = {"args":[],"canvasResizePolicy":0,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":24135720,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
+      try { if (document.documentElement.dataset.routeBuiltPlatform !== 'yandex' && await prepareOffline(config.serviceWorker)) return; }
+      catch (error) { console.warn('Офлайн-копия пока недоступна.', error); }
+      const cached = !!navigator.serviceWorker?.controller;
+      amount.textContent = '';
+      progress.removeAttribute('value');
+      message.textContent = cached ? 'Открываем диспетчерскую…' : 'Загружаем карту и диспетчерскую…';
+      await new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'index.js';
+        script.onload = resolve;
+        script.onerror = () => reject(new Error('Не удалось загрузить движок.'));
+        document.body.appendChild(script);
+      });
+      const missing = Engine.getMissingFeatures({threads: false});
+      if (missing.length) throw new Error('Браузеру требуется ' + missing.join(', '));
+      fitCanvas();
+      new ResizeObserver(fitCanvas).observe(canvas);
+      const engine = new Engine({...config, serviceWorker: ''});
+      await engine.startGame({
+        canvas,
+        canvasResizePolicy: 0,
+        onProgress(current, total) {
+          if (!cached) showBytes(current, total);
+        }
+      });
+      document.querySelector('#loading').remove();
+      canvas.focus();
+      requestAnimationFrame(() => window.RouteBuiltProfile.gameReady());
+    }
+    start().catch(error => {
+      console.error(error);
+      progress.hidden = true;
+      amount.textContent = '';
+      message.textContent = 'Не удалось открыть игру. ' + (error.message || 'Проверь подключение к интернету.');
+      retry.hidden = false;
+    });
+  </script>
+</body>
+</html>
+
